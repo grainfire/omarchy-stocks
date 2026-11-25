@@ -4,6 +4,7 @@
 var VERSION = 1
 var DEFAULT_NAME = "My Stocks"
 var RANGES = ["1d", "5d", "1mo", "6mo", "1y"]
+var CHART_STYLES = ["line", "bars"]
 // Matches Model.MAX_FETCH_SYMBOLS: 30 worst-case 1d payloads fit the 1 MiB
 // response cap.
 var MAX_SYMBOLS = 30
@@ -48,6 +49,11 @@ function normalizeCurrency(value) {
   return /^[A-Z]{3}$/.test(code) ? code : ""
 }
 
+function normalizeChartStyle(value) {
+  var style = trimString(value).toLowerCase()
+  return CHART_STYLES.indexOf(style) === -1 ? "line" : style
+}
+
 function emptyState(now, rand) {
   var listId = newId(now, rand)
   return {
@@ -56,6 +62,7 @@ function emptyState(now, rand) {
     activeWatchlist: listId,
     selectedSymbol: "",
     chartRange: "1d",
+    chartStyle: "line",
     currency: ""
   }
 }
@@ -72,6 +79,7 @@ function copyState(state) {
     activeWatchlist: state.activeWatchlist,
     selectedSymbol: state.selectedSymbol,
     chartRange: state.chartRange,
+    chartStyle: normalizeChartStyle(state.chartStyle),
     currency: state.currency
   }
 }
@@ -131,6 +139,7 @@ function normalizeState(input, now, rand) {
     activeWatchlist: active,
     selectedSymbol: selected,
     chartRange: normalizeRange(input.chartRange),
+    chartStyle: normalizeChartStyle(input.chartStyle),
     currency: normalizeCurrency(input.currency)
   }
 }
@@ -258,6 +267,14 @@ function setChartRange(state, range) {
   return next
 }
 
+function setChartStyle(state, style) {
+  var raw = trimString(style).toLowerCase()
+  if (CHART_STYLES.indexOf(raw) === -1 || normalizeChartStyle(state.chartStyle) === raw) return state
+  var next = copyState(state)
+  next.chartStyle = raw
+  return next
+}
+
 function setCurrency(state, currency) {
   var value = normalizeCurrency(currency)
   if (state.currency === value) return state
@@ -271,6 +288,9 @@ if (typeof module !== "undefined") {
     VERSION: VERSION,
     DEFAULT_NAME: DEFAULT_NAME,
     RANGES: RANGES,
+    CHART_STYLES: CHART_STYLES,
+    normalizeChartStyle: normalizeChartStyle,
+    setChartStyle: setChartStyle,
     MAX_SYMBOLS: MAX_SYMBOLS,
     newId: newId,
     normalizeName: normalizeName,

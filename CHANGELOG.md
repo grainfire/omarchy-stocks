@@ -2,6 +2,21 @@
 
 All notable changes to this plugin are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Bar (OHLC) chart style for the detail chart, toggled with the `Line`/`Bars` chip or `b`, saved in state.
+- Market cap in the detail stats table, from Yahoo's crumb-free fundamentals timeseries, converted to the display currency when a rate is available.
+
+### Changed
+
+- Gains and losses always use conventional green and red instead of the theme's `green`/`red`, which generated themes may set to any hue.
+
+### Fixed
+
+- The 5-minute refresh no longer downloads the range chart (or market cap) while the panel is closed; only bar quotes refresh in the background.
+
 ## [1.2.2] - 2026-11-07
 
 ### Fixed

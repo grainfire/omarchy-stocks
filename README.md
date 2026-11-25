@@ -39,6 +39,11 @@ Then click the bar label to open the app.
 - The `×` on a ticker removes it, after which the next ticker is selected.
 - Range chips (1D/5D/1M/6M/1Y) and the currency chip are saved with the rest
   of the app state.
+- The `Line`/`Bars` chip switches the detail chart between a line and OHLC
+  bars (high–low line, open tick left, close tick right, green when the bar
+  closed above its open). The choice is saved with the rest of the app state.
+- The stats table shows market cap from Yahoo's fundamentals timeseries
+  (updated every few trading days). Funds, indices, FX and crypto show `—`.
 - Clicking `Open on TradingView ↗` opens the selected symbol's TradingView page.
 
 Drag between two points on the detail chart to measure the price change and
@@ -50,7 +55,7 @@ to clear it. Changing ticker, range or currency clears the selection.
 Keyboard: `/` focuses search, `j`/`k` move the selection, `Delete` removes
 the selected ticker, `n` creates a watchlist, `r` renames it, `D` twice
 deletes it, `[`/`]` switch watchlists, `,`/`.` change the chart range, and
-`c` cycles the display currency. `Esc` clears search first, then closes the
+`c` cycles the display currency, and `b` toggles line/bar chart style. `Esc` clears search first, then closes the
 panel.
 
 Useful commands:

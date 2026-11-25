@@ -46,6 +46,10 @@ function cycleSeconds(value, fallback) {
   return n
 }
 
+// Conventional market colours, readable on dark and light themes.
+var UP_COLOR = "#3fb950"
+var DOWN_COLOR = "#f85149"
+
 var CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/"
 
 // Panel chart ranges and the Yahoo bar interval that keeps each one at a
@@ -220,18 +224,34 @@ function parseSeries(result, range) {
   var stamps = result && result.timestamp ? result.timestamp : []
   var quoteBlock = result && result.indicators && result.indicators.quote ? result.indicators.quote[0] : null
   var closes = quoteBlock && quoteBlock.close ? quoteBlock.close : []
+  var opens = quoteBlock && quoteBlock.open ? quoteBlock.open : []
+  var highs = quoteBlock && quoteBlock.high ? quoteBlock.high : []
+  var lows = quoteBlock && quoteBlock.low ? quoteBlock.low : []
   var maxSpan = MAX_SERIES_SPAN[chartRange(range)]
   var out = []
   for (var i = 0; i < stamps.length && i < closes.length; i++) {
     var t = toNumber(stamps[i])
     var c = toNumber(closes[i])
-    if (t === null || c === null) continue
+    if (t === null || c === null || !isFinite(c)) continue
     if (!isFinite(t) || t < 0 || t > MAX_TIMESTAMP) return []
     if (out.length && t < out[out.length - 1].t) return []
-    out.push({ t: t, c: c })
+    out.push(ohlcPoint(t, c, opens[i], highs[i], lows[i]))
   }
   if (out.length > 1 && out[out.length - 1].t - out[0].t > maxSpan) return []
   return out
+}
+
+// A bar for the OHLC chart style. Missing or non-finite open/high/low fall
+// back to the close, and high/low are widened to contain open and close so a
+// malformed bar can never draw outside its own range.
+function ohlcPoint(t, c, open, high, low) {
+  var o = toNumber(open)
+  var h = toNumber(high)
+  var l = toNumber(low)
+  if (o === null || !isFinite(o)) o = c
+  if (h === null || !isFinite(h)) h = Math.max(o, c)
+  if (l === null || !isFinite(l)) l = Math.min(o, c)
+  return { t: t, c: c, o: o, h: Math.max(h, o, c), l: Math.min(l, o, c) }
 }
 
 function firstOpen(result) {
@@ -678,14 +698,18 @@ function loadingLabel(symbol) {
 
 // ---- Chart geometry (pure so Canvas painting stays trivial and testable).
 
-function seriesBounds(series, include) {
+// `withRange` (bar chart style) widens the bounds to each bar's high/low so
+// wicks are not clipped; the line style keeps the tighter close-only bounds.
+function seriesBounds(series, include, withRange) {
   var list = series || []
   if (!list.length) return null
-  var min = list[0].c
-  var max = list[0].c
-  for (var i = 1; i < list.length; i++) {
-    if (list[i].c < min) min = list[i].c
-    if (list[i].c > max) max = list[i].c
+  var min = Infinity
+  var max = -Infinity
+  for (var i = 0; i < list.length; i++) {
+    var lo = withRange && typeof list[i].l === "number" ? list[i].l : list[i].c
+    var hi = withRange && typeof list[i].h === "number" ? list[i].h : list[i].c
+    if (lo < min) min = lo
+    if (hi > max) max = hi
   }
   // Keep a reference line (e.g. previous close) visible even when it sits
   // outside the data's own range.
@@ -752,9 +776,9 @@ function slotFraction(t, series, slots, interval) {
 
 // x is one slot per bar (open-market time only); y is scaled between the
 // series' min (bottom) and max (top).
-function seriesPoints(series, width, height, padding, endTime, boundsValue, interval) {
+function seriesPoints(series, width, height, padding, endTime, boundsValue, interval, withRange) {
   var list = series || []
-  var bounds = seriesBounds(list, boundsValue)
+  var bounds = seriesBounds(list, boundsValue, withRange)
   var slots = seriesSlots(list, endTime, interval)
   if (!bounds) return []
   var pad = padding || 0
@@ -764,6 +788,43 @@ function seriesPoints(series, width, height, padding, endTime, boundsValue, inte
     out.push({ x: x, y: scaleY(list[i].c, bounds, height, pad) })
   }
   return out
+}
+
+// OHLC bar geometry for the "bars" chart style: one bar per series point at
+// the same x as the line style (so drag-to-measure lines up), with y for
+// open/high/low/close and a tick length that fits the slot width.
+function seriesBars(series, width, height, padding, endTime, boundsValue, interval) {
+  var list = series || []
+  var bounds = seriesBounds(list, boundsValue, true)
+  if (!bounds) return []
+  var pad = padding || 0
+  var slots = seriesSlots(list, endTime, interval)
+  var slotWidth = slots > 0 ? (width - pad * 2) / slots : width - pad * 2
+  var tick = Math.max(1, Math.min(4, slotWidth * 0.35))
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i]
+    var o = typeof p.o === "number" ? p.o : p.c
+    var h = typeof p.h === "number" ? p.h : Math.max(o, p.c)
+    var l = typeof p.l === "number" ? p.l : Math.min(o, p.c)
+    out.push({
+      x: slots > 0 ? pad + (i / slots) * (width - pad * 2) : pad,
+      open: scaleY(o, bounds, height, pad),
+      high: scaleY(h, bounds, height, pad),
+      low: scaleY(l, bounds, height, pad),
+      close: scaleY(p.c, bounds, height, pad),
+      tick: tick,
+      up: p.c >= o
+    })
+  }
+  return out
+}
+
+var CHART_STYLES = ["line", "bars"]
+
+function chartStyle(value) {
+  var s = trimString(value).toLowerCase()
+  return CHART_STYLES.indexOf(s) === -1 ? "line" : s
 }
 
 // Axis guides as { t, fraction } (fraction along the slot axis): hourly for
@@ -982,7 +1043,14 @@ function convertSeries(series, rate) {
   var r = toNumber(rate)
   if (r === null || r === 1) return list
   var out = []
-  for (var i = 0; i < list.length; i++) out.push({ t: list[i].t, c: list[i].c * r })
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i]
+    var next = { t: p.t, c: p.c * r }
+    if (typeof p.o === "number") next.o = p.o * r
+    if (typeof p.h === "number") next.h = p.h * r
+    if (typeof p.l === "number") next.l = p.l * r
+    out.push(next)
+  }
   return out
 }
 
@@ -1025,6 +1093,117 @@ function convertAll(quotes, display, rates) {
   var out = []
   for (var i = 0; i < list.length; i++) out.push(convertQuote(list[i], display, rates))
   return out
+}
+
+// ---- Market cap. The chart endpoint has no market cap and Yahoo's quote
+//      endpoints now need a session crumb, but the fundamentals timeseries
+//      serves `trailingMarketCap` (refreshed every few trading days) without
+//      one. Funds, indices, FX and crypto return no rows: shown as "—".
+
+var MARKET_CAP_URL = "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/"
+var MARKET_CAP_LOOKBACK = 60 * 86400
+// Largest company ever is ~5e12 USD; in yen or won it is ~1e15. Anything far
+// beyond that is bad data.
+var MAX_MARKET_CAP = 1e17
+
+function marketCapUrl(symbol, nowSeconds) {
+  var now = Math.floor(toNumber(nowSeconds) || Date.now() / 1000)
+  return (
+    MARKET_CAP_URL +
+    encodeURIComponent(String(symbol)) +
+    "?type=trailingMarketCap&period1=" +
+    (now - MARKET_CAP_LOOKBACK) +
+    "&period2=" +
+    (now + 86400)
+  )
+}
+
+function marketCapCommand(symbols, userAgent, nowSeconds) {
+  var args = curlArgs(userAgent)
+  for (var i = 0; i < symbols.length; i++) args.push(marketCapUrl(symbols[i], nowSeconds))
+  return cappedCurl(args)
+}
+
+// One response line -> { symbol, value, currency, asOf } for the most recent
+// valid row, or null. Never throws.
+function parseMarketCapResponse(line) {
+  var data
+  try {
+    data = JSON.parse(trimString(line))
+  } catch (e) {
+    return null
+  }
+  var result = data && data.timeseries && data.timeseries.result && data.timeseries.result[0]
+  if (!result || typeof result !== "object") return null
+  var meta = result.meta || {}
+  var symbol = Array.isArray(meta.symbol) ? trimString(meta.symbol[0]).toUpperCase() : ""
+  var rows = Array.isArray(result.trailingMarketCap) ? result.trailingMarketCap : []
+  var best = null
+  for (var i = 0; i < rows.length && i < 400; i++) {
+    var row = rows[i]
+    if (!row || typeof row !== "object") continue
+    var value = toNumber(row.reportedValue && row.reportedValue.raw)
+    if (value === null || !isFinite(value) || value <= 0 || value > MAX_MARKET_CAP) continue
+    var asOf = /^\d{4}-\d{2}-\d{2}$/.test(String(row.asOfDate || "")) ? String(row.asOfDate) : ""
+    if (best && asOf !== "" && asOf < best.asOf) continue
+    best = { symbol: symbol, value: value, currency: normalizeCurrency(row.currencyCode), asOf: asOf }
+  }
+  return best
+}
+
+// Whole curl stdout -> { SYM: { value, currency, asOf } | null } for every
+// requested symbol, matched by symbol and falling back to position.
+function parseMarketCapLines(text, symbols) {
+  var requested = symbols || []
+  var lines = String(text || "").split("\n")
+  if (lines.length && lines[lines.length - 1] === "") lines.pop()
+  var positional = lines.length === requested.length
+  var bySymbol = {}
+  var byIndex = []
+  for (var i = 0; i < lines.length; i++) {
+    var parsed = parseMarketCapResponse(lines[i])
+    byIndex.push(parsed)
+    if (parsed && parsed.symbol) bySymbol[parsed.symbol] = parsed
+  }
+  var out = {}
+  for (var j = 0; j < requested.length; j++) {
+    var symbol = String(requested[j]).toUpperCase()
+    var hit = bySymbol[symbol] || (positional && byIndex[j] && !byIndex[j].symbol ? byIndex[j] : null)
+    out[symbol] = hit ? { value: hit.value, currency: hit.currency, asOf: hit.asOf } : null
+  }
+  return out
+}
+
+// "4.94T", "84.97B", "512.3M": the detail pane wants more precision than the
+// screen's whole-unit formatMarketCap.
+function formatMarketCapDetail(value) {
+  var n = toNumber(value)
+  if (n === null || n <= 0 || !isFinite(n)) return ""
+  if (n >= 1e12) return (n / 1e12).toFixed(2) + "T"
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B"
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M"
+  return withThousands(Math.round(n).toFixed(0))
+}
+
+// Market cap text for the stats table, in the display currency when a rate
+// is known. The currency code is appended when it differs from the quote's
+// shown currency (ADRs report in USD, a converted rate may still be loading).
+function marketCapLabel(cap, quote, display, rates) {
+  if (!cap || toNumber(cap.value) === null) return ""
+  var value = cap.value
+  var code = cap.currency
+  var target = normalizeCurrency(display)
+  if (target !== "" && code !== "" && code !== target) {
+    var rate = rateFor(code, target, rates)
+    if (rate !== null) {
+      value = value * rate
+      code = target
+    }
+  }
+  var text = formatMarketCapDetail(value)
+  if (text === "") return ""
+  var shown = quote ? quoteCurrency(quote.currency).code : ""
+  return code !== "" && code !== shown ? text + " " + code : text
 }
 
 if (typeof module !== "undefined") {
@@ -1101,6 +1280,18 @@ if (typeof module !== "undefined") {
     rateFor: rateFor,
     convertSeries: convertSeries,
     convertQuote: convertQuote,
-    convertAll: convertAll
+    convertAll: convertAll,
+    UP_COLOR: UP_COLOR,
+    DOWN_COLOR: DOWN_COLOR,
+    ohlcPoint: ohlcPoint,
+    seriesBars: seriesBars,
+    CHART_STYLES: CHART_STYLES,
+    chartStyle: chartStyle,
+    marketCapUrl: marketCapUrl,
+    marketCapCommand: marketCapCommand,
+    parseMarketCapResponse: parseMarketCapResponse,
+    parseMarketCapLines: parseMarketCapLines,
+    formatMarketCapDetail: formatMarketCapDetail,
+    marketCapLabel: marketCapLabel
   }
 }

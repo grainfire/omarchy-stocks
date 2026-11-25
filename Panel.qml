@@ -35,6 +35,8 @@ Panel {
   readonly property string selectedSymbol: String(store.selectedSymbol || "")
   readonly property string activeRange: Store.normalizeRange(store.chartRange)
   readonly property string displayCurrency: Store.normalizeCurrency(store.currency)
+  readonly property string chartStyle: Store.normalizeChartStyle(store.chartStyle)
+  readonly property bool barStyle: chartStyle === "bars"
 
   // ---- Quotes, chart and FX ----------------------------------------------
   property var quotes: []
@@ -47,6 +49,13 @@ Panel {
   property string chartRequestedRange: ""
   property bool chartLoading: false
   property var rates: ({})
+  // Market cap per symbol: { value, currency, asOf } or null when Yahoo has
+  // none (funds, crypto, FX). Fetched for the selected symbol only and kept
+  // for MARKET_CAP_TTL_MS since Yahoo refreshes it every few trading days.
+  property var marketCaps: ({})
+  property var marketCapFetchedAt: ({})
+  property string marketCapRequested: ""
+  readonly property real marketCapTtlMs: 6 * 60 * 60 * 1000
   property var ratesRequested: []
   property int ratesRetries: 0
   property string fetchError: ""
@@ -111,10 +120,11 @@ Panel {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color mutedForeground: Qt.darker(barForeground, 1.5)
   readonly property color urgentForeground: bar ? bar.urgent : Color.urgent
-  property string themeGreen: ""
-  property string themeRed: ""
-  readonly property color upColor: themeGreen !== "" ? themeGreen : "#5fbf6f"
-  readonly property color downColor: themeRed !== "" ? themeRed : urgentForeground
+  // Fixed market colours (green up, red down) like other finance apps.
+  // Theme palettes are not used: generated themes often set `red`/`green`
+  // to whatever hue fits the wallpaper, which made losses look like gains.
+  readonly property color upColor: Model.UP_COLOR
+  readonly property color downColor: Model.DOWN_COLOR
 
   function trendColor(quote) {
     if (Model.isDown(quote)) return root.downColor
@@ -322,10 +332,15 @@ Panel {
   }
 
   // ---- Fetching -----------------------------------------------------------
-  function refresh() {
+  // Quotes feed the bar, so they refresh always; the range chart and market
+  // cap are only visible in the panel, so the timer skips them while it is
+  // closed. `panelVisible` lets open() load them before `opened` settles.
+  function refresh(panelVisible) {
     root.retries = 0
     root.startFetch()
+    if (!panelVisible && !root.opened) return
     root.ensureChartSeries(true)
+    root.ensureMarketCap()
   }
 
   function startFetch() {
@@ -363,6 +378,13 @@ Panel {
 
   function ensureRates() {
     var pairs = Model.ratePairs(root.quotes, root.displayCurrency)
+    // The selected market cap can be reported in a currency none of the
+    // quotes use (ADRs), so ask for that pair as well.
+    var cap = root.marketCaps[root.selectedSymbol]
+    if (cap && cap.currency && root.displayCurrency !== "" && cap.currency !== root.displayCurrency) {
+      var capPair = cap.currency + root.displayCurrency + "=X"
+      if (pairs.indexOf(capPair) === -1) pairs.push(capPair)
+    }
     if (!pairs.length || ratesProc.running) return
     root.ratesRequested = pairs
     ratesProc.command = Model.curlCommand(pairs, root.userAgent, "1d")
@@ -392,6 +414,37 @@ Panel {
     if (root.retries >= 3) return
     root.retries++
     retryTimer.restart()
+  }
+
+  // ---- Market cap ---------------------------------------------------------
+  function ensureMarketCap() {
+    var symbol = root.selectedSymbol
+    if (symbol === "" || marketCapProc.running) return
+    var fetched = root.marketCapFetchedAt[symbol] || 0
+    if (fetched > 0 && Date.now() - fetched < root.marketCapTtlMs) return
+    root.marketCapRequested = symbol
+    marketCapProc.command = Model.marketCapCommand([symbol], root.userAgent, Math.floor(Date.now() / 1000))
+    marketCapProc.running = true
+  }
+
+  function handleMarketCapOutput(text) {
+    var symbol = root.marketCapRequested
+    var raw = String(text || "")
+    // No response (offline, timeout): leave it uncached so the next refresh retries.
+    if (symbol !== "" && raw.replace(/\s+/g, "") !== "") {
+      var parsed = Model.parseMarketCapLines(raw, [symbol])
+      var caps = {}
+      for (var k in root.marketCaps) caps[k] = root.marketCaps[k]
+      caps[symbol] = parsed[symbol]
+      root.marketCaps = caps
+      var stamps = {}
+      for (var s in root.marketCapFetchedAt) stamps[s] = root.marketCapFetchedAt[s]
+      stamps[symbol] = Date.now()
+      root.marketCapFetchedAt = stamps
+    }
+    // The selection changed while this response was in flight.
+    if (symbol !== root.selectedSymbol) Qt.callLater(root.ensureMarketCap)
+    else if (root.displayCurrency !== "") Qt.callLater(root.ensureRates)
   }
 
   // ---- Range chart --------------------------------------------------------
@@ -444,6 +497,10 @@ Panel {
     root.commit(Store.setChartRange(root.store, range))
   }
 
+  function toggleChartStyle() {
+    root.commit(Store.setChartStyle(root.store, root.barStyle ? "line" : "bars"))
+  }
+
   function selectCurrency(step) {
     var next = Model.currencyCycle(root.displayCurrency, Model.DEFAULT_CURRENCIES, step)
     root.commit(Store.setCurrency(root.store, next))
@@ -473,7 +530,7 @@ Panel {
   // ---- Lifecycle ----------------------------------------------------------
   function open() {
     root.controller.show()
-    root.refresh()
+    root.refresh(true)
   }
 
   function close() {
@@ -512,6 +569,7 @@ Panel {
     root.chartSeriesEnd = 0
     root.chartSeriesRange = ""
     if (root.opened) Qt.callLater(function() { root.ensureChartSeries(true) })
+    if (root.opened) Qt.callLater(root.ensureMarketCap)
     if (root.selectedSymbol !== "" && root.quoteFor(root.selectedSymbol) === null) {
       if (fetchProc.running) root.fetchPending = true
       else Qt.callLater(root.startFetch)
@@ -561,6 +619,14 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.handleChartOutput(text)
+    }
+  }
+
+  Process {
+    id: marketCapProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleMarketCapOutput(text)
     }
   }
 
@@ -628,22 +694,6 @@ Panel {
     onTriggered: if (root.symbols.length > 0) root.refresh()
   }
 
-  FileView {
-    id: themeColors
-    path: Color.currentThemePath + "/colors.toml"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
-      root.themeGreen = Model.parseThemeColor(text(), "green")
-      root.themeRed = Model.parseThemeColor(text(), "red")
-    }
-    onLoadFailed: {
-      root.themeGreen = ""
-      root.themeRed = ""
-    }
-  }
-
   // ---- Chart sparkline / line --------------------------------------------
   component SeriesCanvas: Canvas {
     id: canvas
@@ -660,8 +710,16 @@ Panel {
     property bool grid: false
     property color gridColor: "white"
     property string range: ""
+    // "line" (default) or "bars": OHLC bars coloured by close vs open.
+    property string style: "line"
+    property color upColor: lineColor
+    property color downColor: lineColor
+    readonly property bool bars: style === "bars"
 
     onSeriesChanged: requestPaint()
+    onStyleChanged: requestPaint()
+    onUpColorChanged: requestPaint()
+    onDownColorChanged: requestPaint()
     onLineColorChanged: requestPaint()
     onReferenceValueChanged: requestPaint()
     onReferenceColorChanged: requestPaint()
@@ -676,11 +734,11 @@ Panel {
     onPaint: {
       var ctx = getContext("2d")
       ctx.reset()
-      var pts = Model.seriesPoints(canvas.series, canvas.width, canvas.height, canvas.pad, canvas.endTime, canvas.boundsValue, canvas.interval)
+      var pts = Model.seriesPoints(canvas.series, canvas.width, canvas.height, canvas.pad, canvas.endTime, canvas.boundsValue, canvas.interval, canvas.bars)
       if (pts.length < 2) return
 
       if (canvas.grid) {
-        var bounds = Model.seriesBounds(canvas.series, canvas.boundsValue)
+        var bounds = Model.seriesBounds(canvas.series, canvas.boundsValue, canvas.bars)
         ctx.strokeStyle = Qt.rgba(canvas.gridColor.r, canvas.gridColor.g, canvas.gridColor.b, 0.18)
         ctx.lineWidth = 1
         ctx.setLineDash([3, 3])
@@ -702,7 +760,7 @@ Panel {
         ctx.setLineDash([])
       }
 
-      if (canvas.fill) {
+      if (canvas.fill && !canvas.bars) {
         var gradient = ctx.createLinearGradient(0, 0, 0, canvas.height)
         gradient.addColorStop(0, Qt.rgba(canvas.lineColor.r, canvas.lineColor.g, canvas.lineColor.b, 0.28))
         gradient.addColorStop(1, Qt.rgba(canvas.lineColor.r, canvas.lineColor.g, canvas.lineColor.b, 0.0))
@@ -715,7 +773,7 @@ Panel {
         ctx.fill()
       }
 
-      var refY = Model.valueToY(canvas.referenceValue, Model.seriesBounds(canvas.series, canvas.boundsValue), canvas.height, canvas.pad)
+      var refY = Model.valueToY(canvas.referenceValue, Model.seriesBounds(canvas.series, canvas.boundsValue, canvas.bars), canvas.height, canvas.pad)
       if (refY !== null) {
         ctx.strokeStyle = Qt.rgba(canvas.referenceColor.r, canvas.referenceColor.g, canvas.referenceColor.b, 0.55)
         ctx.lineWidth = 1
@@ -725,6 +783,32 @@ Panel {
         ctx.lineTo(canvas.width - canvas.pad, refY)
         ctx.stroke()
         ctx.setLineDash([])
+      }
+
+      if (canvas.bars) {
+        // OHLC: vertical high-low line, open tick left, close tick right.
+        // Two passes (up, then down) keep it to two stroke calls.
+        var bars = Model.seriesBars(canvas.series, canvas.width, canvas.height, canvas.pad, canvas.endTime, canvas.boundsValue, canvas.interval)
+        ctx.lineWidth = bars.length > 120 ? 1 : 1.5
+        ctx.lineCap = "butt"
+        for (var pass = 0; pass < 2; pass++) {
+          var wantUp = pass === 0
+          ctx.strokeStyle = wantUp ? canvas.upColor : canvas.downColor
+          ctx.beginPath()
+          for (var b = 0; b < bars.length; b++) {
+            var bar = bars[b]
+            if (bar.up !== wantUp) continue
+            var bx = Math.round(bar.x) + 0.5
+            ctx.moveTo(bx, bar.high)
+            ctx.lineTo(bx, Math.max(bar.low, bar.high + 1))
+            ctx.moveTo(bx - bar.tick, bar.open)
+            ctx.lineTo(bx, bar.open)
+            ctx.moveTo(bx, bar.close)
+            ctx.lineTo(bx + bar.tick, bar.close)
+          }
+          ctx.stroke()
+        }
+        return
       }
 
       ctx.strokeStyle = canvas.lineColor
@@ -772,6 +856,7 @@ Panel {
           }
         }
         else if (text === "c") root.selectCurrency(1)
+        else if (text === "b") root.toggleChartStyle()
         else if (text === "[") root.cycleWatchlist(-1)
         else if (text === "]") root.cycleWatchlist(1)
         else if (text === ",") root.cycleRange(-1)
@@ -1421,6 +1506,17 @@ Panel {
                     onClicked: root.selectCurrency(1)
                     onRightClicked: root.selectCurrency(-1)
                   }
+
+                  Button {
+                    text: root.barStyle ? "Bars" : "Line"
+                    selected: root.barStyle
+                    fontSize: Style.font.caption
+                    foreground: root.barForeground
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(3)
+                    tooltipText: "Chart style (b)"
+                    onClicked: root.toggleChartStyle()
+                  }
                 }
 
                 // Price chart.
@@ -1428,13 +1524,13 @@ Panel {
                   id: chartFrame
                   width: parent.width
                   height: Style.space(250)
-                  readonly property var bounds: Model.seriesBounds(root.detailSeries)
+                  readonly property var bounds: Model.seriesBounds(root.detailSeries, null, root.barStyle)
                   readonly property var selectionSeries: root.detailSeries
                   onSelectionSeriesChanged: clearSelection()
                   property int selectionStart: -1
                   property int selectionEnd: -1
                   readonly property var points: Model.seriesPoints(root.detailSeries, width, height,
-                    detailChart.pad, detailChart.endTime, detailChart.boundsValue, detailChart.interval)
+                    detailChart.pad, detailChart.endTime, detailChart.boundsValue, detailChart.interval, root.barStyle)
                   readonly property var measurement: Selection.measurement(root.detailSeries, selectionStart, selectionEnd)
                   readonly property color selectionColor: measurement ? root.signedColor(measurement.change) : root.barForeground
                   readonly property real selectionLeft: measurement ? points[Math.min(selectionStart, selectionEnd)].x : 0
@@ -1457,6 +1553,9 @@ Panel {
                     lineWidth: 1.75
                     pad: 4
                     fill: true
+                    style: root.chartStyle
+                    upColor: root.upColor
+                    downColor: root.downColor
                     referenceValue: root.activeRange === "1d" && Model.isValid(root.detailQuote)
                       ? root.detailQuote.prevClose : null
                   }
@@ -1648,6 +1747,8 @@ Panel {
                     ["52w range", root.detailQuote.week52Low !== null && root.detailQuote.week52High !== null
                       ? Model.formatPrice(root.detailQuote.week52Low) + " – " + Model.formatPrice(root.detailQuote.week52High) : ""],
                     ["Volume", Model.formatVolume(root.detailQuote.volume)],
+                    ["Market cap", Model.marketCapLabel(root.marketCaps[root.detailQuote.symbol],
+                      root.detailQuote, root.displayCurrency, root.rates)],
                     ["Last trade", root.detailQuote.marketTime !== null
                       ? Qt.formatDateTime(new Date(root.detailQuote.marketTime * 1000), "ddd HH:mm") : ""]
                   ] : []

@@ -178,3 +178,16 @@ test("statePath honors XDG_STATE_HOME and falls back to HOME", () => {
   assert.equal(Store.statePath("/home/me", "/state"), "/state/omarchy/stocks/state.json")
   assert.equal(Store.statePath("/home/me", ""), "/home/me/.local/state/omarchy/stocks/state.json")
 })
+
+test("chartStyle defaults to line, normalizes and persists", () => {
+  const empty = Store.emptyState(1, () => 0.5)
+  assert.equal(empty.chartStyle, "line")
+  assert.equal(Store.parseState('{"watchlists":[{"id":"a","symbols":[]}]}').chartStyle, "line")
+  assert.equal(Store.parseState('{"watchlists":[{"id":"a","symbols":[]}],"chartStyle":"BARS"}').chartStyle, "bars")
+  assert.equal(Store.parseState('{"watchlists":[{"id":"a","symbols":[]}],"chartStyle":"pie"}').chartStyle, "line")
+  const bars = Store.setChartStyle(empty, "bars")
+  assert.equal(bars.chartStyle, "bars")
+  assert.equal(Store.setChartStyle(bars, "pie"), bars)
+  assert.equal(Store.setChartStyle(bars, "bars"), bars)
+  assert.equal(Store.parseState(Store.serializeState(bars)).chartStyle, "bars")
+})

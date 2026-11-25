@@ -542,11 +542,17 @@ const SERIES_LINE = JSON.stringify({
 
 test("parseChartResponse: series skips nulls, reads open/volume, prefers previousClose", () => {
   const q = Model.parseChartResponse(SERIES_LINE)
-  assert.deepEqual(q.series, [
-    { t: 100, c: 305.76 },
-    { t: 300, c: 305.69 },
-    { t: 400, c: 305.59 }
-  ])
+  assert.deepEqual(
+    q.series.map(p => ({ t: p.t, c: p.c })),
+    [
+      { t: 100, c: 305.76 },
+      { t: 300, c: 305.69 },
+      { t: 400, c: 305.59 }
+    ]
+  )
+  // Missing open/high/low fall back to the close; high/low always contain o and c.
+  assert.deepEqual(q.series[0], { t: 100, c: 305.76, o: 305.76, h: 305.76, l: 305.76 })
+  assert.deepEqual(q.series[1], { t: 300, c: 305.69, o: 305.7, h: 305.7, l: 305.69 })
   assert.equal(q.open, 305.8)
   assert.equal(q.volume, 32743947)
   assert.equal(q.prevClose, 305.93)
@@ -967,4 +973,133 @@ test("formatSignedPercent2: two decimals with an explicit sign", () => {
   assert.equal(Model.formatSignedPercent2(1.2), "+1.20%")
   assert.equal(Model.formatSignedPercent2(0), "+0.00%")
   assert.equal(Model.formatSignedPercent2(null), "")
+})
+
+test("ohlcPoint: widens high/low to contain open and close, ignores junk", () => {
+  assert.deepEqual(Model.ohlcPoint(1, 10, 9, 8, 12), { t: 1, c: 10, o: 9, h: 10, l: 9 })
+  assert.deepEqual(Model.ohlcPoint(1, 10, "x", null, Infinity), { t: 1, c: 10, o: 10, h: 10, l: 10 })
+  assert.deepEqual(Model.ohlcPoint(1, 10, 11, 13, 7), { t: 1, c: 10, o: 11, h: 13, l: 7 })
+})
+
+test("seriesBounds: withRange includes highs and lows, line keeps close-only bounds", () => {
+  const s = [
+    { t: 1, c: 10, o: 9, h: 12, l: 8 },
+    { t: 2, c: 11, o: 10, h: 11.5, l: 9.5 }
+  ]
+  assert.deepEqual(Model.seriesBounds(s), { min: 10, max: 11 })
+  assert.deepEqual(Model.seriesBounds(s, null, true), { min: 8, max: 12 })
+  // Close-only series (sparklines, older data) still work in bar mode.
+  assert.deepEqual(
+    Model.seriesBounds(
+      [
+        { t: 1, c: 3 },
+        { t: 2, c: 5 }
+      ],
+      null,
+      true
+    ),
+    { min: 3, max: 5 }
+  )
+})
+
+test("seriesBars: one bar per point at line x positions, up/down by close vs open", () => {
+  const s = [
+    { t: 1, c: 10, o: 9, h: 12, l: 8 },
+    { t: 2, c: 9, o: 11, h: 11, l: 8 }
+  ]
+  const bars = Model.seriesBars(s, 104, 44, 2, 0, null, 0)
+  const pts = Model.seriesPoints(s, 104, 44, 2, 0, null, 0, true)
+  assert.equal(bars.length, 2)
+  assert.deepEqual(
+    bars.map(b => b.x),
+    pts.map(p => p.x)
+  )
+  assert.equal(bars[0].up, true)
+  assert.equal(bars[1].up, false)
+  assert.equal(bars[0].high, 2) // 12 is the max -> top padding
+  assert.equal(bars[0].low, 42) // 8 is the min -> bottom padding
+  assert.ok(bars[0].tick >= 1 && bars[0].tick <= 4)
+  assert.deepEqual(Model.seriesBars([], 100, 40, 2), [])
+})
+
+test("chartStyle: line and bars, anything else falls back to line", () => {
+  assert.equal(Model.chartStyle("bars"), "bars")
+  assert.equal(Model.chartStyle(" BARS "), "bars")
+  assert.equal(Model.chartStyle("candles"), "line")
+  assert.equal(Model.chartStyle(undefined), "line")
+})
+
+test("convertSeries scales open/high/low with the close", () => {
+  assert.deepEqual(Model.convertSeries([{ t: 1, c: 2, o: 1, h: 3, l: 1 }], 2), [{ t: 1, c: 4, o: 2, h: 6, l: 2 }])
+})
+
+const capLine = (symbol, rows) =>
+  JSON.stringify({
+    timeseries: {
+      result: [{ meta: { symbol: [symbol], type: ["trailingMarketCap"] }, trailingMarketCap: rows }],
+      error: null
+    }
+  })
+
+test("marketCapUrl: encodes the symbol and asks for a bounded recent window", () => {
+  const url = Model.marketCapUrl("BRK-B", 1800000000)
+  assert.ok(url.startsWith("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/"))
+  assert.ok(url.includes("/BRK-B?type=trailingMarketCap&"))
+  assert.ok(url.includes("period1=" + (1800000000 - 60 * 86400)))
+  assert.ok(Model.marketCapUrl("^GSPC", 1).includes("%5EGSPC"))
+})
+
+test("parseMarketCapResponse: latest valid row wins, junk is ignored", () => {
+  const line = capLine("AAPL", [
+    { asOfDate: "2026-11-17", currencyCode: "USD", reportedValue: { raw: 5.1e12 } },
+    { asOfDate: "2026-11-23", currencyCode: "USD", reportedValue: { raw: 4.94e12 } },
+    { asOfDate: "2026-11-24", currencyCode: "USD", reportedValue: { raw: -1 } },
+    { asOfDate: "<b>x</b>", currencyCode: "USD", reportedValue: { raw: 1e30 } },
+    null
+  ])
+  assert.deepEqual(Model.parseMarketCapResponse(line), {
+    symbol: "AAPL",
+    value: 4.94e12,
+    currency: "USD",
+    asOf: "2026-11-23"
+  })
+  assert.equal(Model.parseMarketCapResponse(capLine("SPY", undefined)), null)
+  assert.equal(Model.parseMarketCapResponse("not json"), null)
+  assert.equal(Model.parseMarketCapResponse(""), null)
+})
+
+test("parseMarketCapLines: matches by symbol, missing data is null", () => {
+  const text =
+    capLine("BP.L", [{ asOfDate: "2026-11-20", currencyCode: "GBP", reportedValue: { raw: 8.5e10 } }]) +
+    "\n" +
+    capLine("SPY", []) +
+    "\n"
+  assert.deepEqual(Model.parseMarketCapLines(text, ["SPY", "BP.L"]), {
+    SPY: null,
+    "BP.L": { value: 8.5e10, currency: "GBP", asOf: "2026-11-20" }
+  })
+  assert.deepEqual(Model.parseMarketCapLines("", ["X"]), { X: null })
+})
+
+test("formatMarketCapDetail", () => {
+  assert.equal(Model.formatMarketCapDetail(4.9375e12), "4.94T")
+  assert.equal(Model.formatMarketCapDetail(84.97e9), "84.97B")
+  assert.equal(Model.formatMarketCapDetail(512.34e6), "512.3M")
+  assert.equal(Model.formatMarketCapDetail(950000), "950,000")
+  assert.equal(Model.formatMarketCapDetail(null), "")
+  assert.equal(Model.formatMarketCapDetail(0), "")
+})
+
+test("marketCapLabel: converts to display currency, tags a differing currency", () => {
+  const usd = { value: 2e12, currency: "USD", asOf: "2026-11-23" }
+  const gbp = { value: 8.5e10, currency: "GBP", asOf: "2026-11-20" }
+  assert.equal(Model.marketCapLabel(usd, { currency: "USD" }, "", {}), "2.00T")
+  // London quotes in pence: GBp and GBP are the same currency.
+  assert.equal(Model.marketCapLabel(gbp, { currency: "GBp" }, "", {}), "85.00B")
+  assert.equal(Model.marketCapLabel(gbp, { currency: "EUR" }, "EUR", { "GBPEUR=X": 1.2 }), "102.00B")
+  // Rate not loaded yet: keep the native value and say which currency it is.
+  assert.equal(Model.marketCapLabel(gbp, { currency: "EUR" }, "EUR", {}), "85.00B GBP")
+  // ADR: quote in USD, cap reported in another currency.
+  assert.equal(Model.marketCapLabel({ value: 5e13, currency: "TWD" }, { currency: "USD" }, "", {}), "50.00T TWD")
+  assert.equal(Model.marketCapLabel(null, { currency: "USD" }, "", {}), "")
 })

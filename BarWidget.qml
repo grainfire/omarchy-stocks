@@ -17,8 +17,8 @@ BarWidget {
   readonly property string changeText: panel ? panel.barChange : ""
   readonly property bool quoteDown: panel ? panel.barDown : false
   readonly property bool quoteUp: panel ? panel.barUp : false
-  readonly property color upColor: panel ? panel.upColor : "#5fbf6f"
-  readonly property color downColor: panel ? panel.downColor : (bar ? bar.urgent : Color.urgent)
+  readonly property color upColor: panel ? panel.upColor : "#3fb950"
+  readonly property color downColor: panel ? panel.downColor : "#f85149"
 
   function injectPanel() {
     var target = panelLoader.item
