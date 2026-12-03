@@ -1022,10 +1022,11 @@ test("seriesBars: one bar per point at line x positions, up/down by close vs ope
   assert.deepEqual(Model.seriesBars([], 100, 40, 2), [])
 })
 
-test("chartStyle: line and bars, anything else falls back to line", () => {
+test("chartStyle: line, bars and candles, anything else falls back to line", () => {
   assert.equal(Model.chartStyle("bars"), "bars")
   assert.equal(Model.chartStyle(" BARS "), "bars")
-  assert.equal(Model.chartStyle("candles"), "line")
+  assert.equal(Model.chartStyle("candles"), "candles")
+  assert.equal(Model.chartStyle("pie"), "line")
   assert.equal(Model.chartStyle(undefined), "line")
 })
 
@@ -1044,8 +1045,8 @@ const capLine = (symbol, rows) =>
 test("marketCapUrl: encodes the symbol and asks for a bounded recent window", () => {
   const url = Model.marketCapUrl("BRK-B", 1800000000)
   assert.ok(url.startsWith("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/"))
-  assert.ok(url.includes("/BRK-B?type=trailingMarketCap&"))
-  assert.ok(url.includes("period1=" + (1800000000 - 60 * 86400)))
+  assert.ok(url.includes("/BRK-B?type=trailingMarketCap,quarterlyOrdinarySharesNumber,annualOrdinarySharesNumber&"))
+  assert.ok(url.includes("period1=" + (1800000000 - 400 * 86400)))
   assert.ok(Model.marketCapUrl("^GSPC", 1).includes("%5EGSPC"))
 })
 
@@ -1102,4 +1103,98 @@ test("marketCapLabel: converts to display currency, tags a differing currency", 
   // ADR: quote in USD, cap reported in another currency.
   assert.equal(Model.marketCapLabel({ value: 5e13, currency: "TWD" }, { currency: "USD" }, "", {}), "50.00T TWD")
   assert.equal(Model.marketCapLabel(null, { currency: "USD" }, "", {}), "")
+})
+
+test("parseMarketCapResponse: falls back to the newest share count without trailingMarketCap", () => {
+  const line = JSON.stringify({
+    timeseries: {
+      result: [
+        { meta: { symbol: ["NVDA"], type: ["trailingMarketCap"] } },
+        {
+          meta: { symbol: ["NVDA"], type: ["quarterlyOrdinarySharesNumber"] },
+          quarterlyOrdinarySharesNumber: [
+            { asOfDate: "2026-04-30", reportedValue: { raw: 2.43e10 } },
+            { asOfDate: "2026-07-31", reportedValue: { raw: 2.4147e10 } },
+            { asOfDate: "2026-08-31", reportedValue: { raw: 1e20 } }
+          ]
+        },
+        {
+          meta: { symbol: ["NVDA"], type: ["annualOrdinarySharesNumber"] },
+          annualOrdinarySharesNumber: [{ asOfDate: "2026-01-31", reportedValue: { raw: 2.4304e10 } }]
+        }
+      ],
+      error: null
+    }
+  })
+  assert.deepEqual(Model.parseMarketCapResponse(line), {
+    symbol: "NVDA",
+    value: null,
+    shares: 2.4147e10,
+    currency: "",
+    asOf: "2026-07-31"
+  })
+  assert.deepEqual(Model.parseMarketCapLines(line + "\n", ["NVDA"]), {
+    NVDA: { value: null, shares: 2.4147e10, currency: "", asOf: "2026-07-31" }
+  })
+})
+
+test("marketCapLabel: estimates shares x price in the quote currency", () => {
+  const cap = { value: null, shares: 2e9, currency: "", asOf: "2026-09-30" }
+  assert.equal(Model.marketCapLabel(cap, { currency: "USD", price: 150 }, "", {}), "≈ 300.00B")
+  // Pence quotes are scaled to pounds.
+  assert.equal(Model.marketCapLabel(cap, { currency: "GBp", price: 500 }, "", {}), "≈ 10.00B")
+  assert.equal(Model.marketCapLabel(cap, { currency: "USD", price: null }, "", {}), "")
+})
+
+test("ohlcPoint keeps sane volume; seriesVolumes scales and colours bars", () => {
+  const raw = [
+    [100, 10, 9, 11, 8, 100],
+    [200, 9, 10, 10, 8, -5],
+    [300, 11, 10, 12, 9, 400],
+    [400, 12, 13, 13, 11, null]
+  ]
+  const series = raw.map(r => Model.ohlcPoint(...r))
+  assert.deepEqual(
+    series.map(p => p.v),
+    [100, undefined, 400, undefined]
+  )
+  assert.equal(Model.ohlcPoint(1, 1, 1, 1, 1, 1e20).v, undefined)
+  assert.equal(Model.seriesMaxVolume(series), 400)
+  assert.deepEqual(
+    Model.convertSeries(series, 2).map(p => p.v),
+    [100, undefined, 400, undefined]
+  )
+
+  const vols = Model.seriesVolumes(series, 300, 100, 0, 0, 0, false)
+  assert.equal(vols.length, 2)
+  assert.equal(vols[1].top, 0)
+  assert.equal(vols[0].top, 75)
+  assert.deepEqual(
+    vols.map(v => v.up),
+    [true, true]
+  )
+  // By open: bar 3 closed above its open, bar 1 too.
+  assert.deepEqual(
+    Model.seriesVolumes(series, 300, 100, 0, 0, 0, true).map(v => v.up),
+    [true, true]
+  )
+  assert.deepEqual(Model.seriesVolumes([{ t: 1, c: 1 }], 100, 50, 0, 0, 0, false), [])
+})
+
+test("seriesBars: candles colour by previous close, hollow by close vs open", () => {
+  const series = [
+    { t: 1, o: 10, h: 12, l: 9, c: 11 },
+    { t: 2, o: 12, h: 13, l: 10, c: 11.5 },
+    { t: 3, o: 10, h: 12, l: 9, c: 11 }
+  ]
+  const bars = Model.seriesBars(series, 300, 100, 0, 0, 0)
+  assert.deepEqual(
+    bars.map(b => b.rising),
+    [true, true, false]
+  )
+  assert.deepEqual(
+    bars.map(b => b.up),
+    [true, false, true]
+  )
+  assert.ok(bars[0].half > 0 && bars[0].half <= 7)
 })

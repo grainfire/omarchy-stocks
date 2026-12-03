@@ -4,7 +4,7 @@
 var VERSION = 1
 var DEFAULT_NAME = "My Stocks"
 var RANGES = ["1d", "5d", "1mo", "6mo", "1y"]
-var CHART_STYLES = ["line", "bars"]
+var CHART_STYLES = ["line", "bars", "candles"]
 // Matches Model.MAX_FETCH_SYMBOLS: 30 worst-case 1d payloads fit the 1 MiB
 // response cap.
 var MAX_SYMBOLS = 30

@@ -36,7 +36,10 @@ Panel {
   readonly property string activeRange: Store.normalizeRange(store.chartRange)
   readonly property string displayCurrency: Store.normalizeCurrency(store.currency)
   readonly property string chartStyle: Store.normalizeChartStyle(store.chartStyle)
-  readonly property bool barStyle: chartStyle === "bars"
+  // Bars and candles scale to each bar's high/low; the line only to closes.
+  readonly property bool barStyle: chartStyle !== "line"
+  readonly property var chartStyles: ["line", "bars", "candles"]
+  readonly property var chartStyleNames: ({ line: "Line", bars: "Bars", candles: "Candles" })
 
   // ---- Quotes, chart and FX ----------------------------------------------
   property var quotes: []
@@ -497,8 +500,12 @@ Panel {
     root.commit(Store.setChartRange(root.store, range))
   }
 
-  function toggleChartStyle() {
-    root.commit(Store.setChartStyle(root.store, root.barStyle ? "line" : "bars"))
+  // Line -> Bars -> Candles -> Line; step -1 goes back.
+  function toggleChartStyle(step) {
+    var n = root.chartStyles.length
+    var i = root.chartStyles.indexOf(root.chartStyle)
+    var next = root.chartStyles[((i + (step || 1)) % n + n) % n]
+    root.commit(Store.setChartStyle(root.store, next))
   }
 
   function selectCurrency(step) {
@@ -710,11 +717,14 @@ Panel {
     property bool grid: false
     property color gridColor: "white"
     property string range: ""
-    // "line" (default) or "bars": OHLC bars coloured by close vs open.
+    // "line" (default), "bars" (OHLC bars coloured by close vs open) or
+    // "candles" (hollow candles: colour is close vs previous close, the body
+    // is hollow when close >= open and filled when close < open).
     property string style: "line"
     property color upColor: lineColor
     property color downColor: lineColor
-    readonly property bool bars: style === "bars"
+    readonly property bool bars: style !== "line"
+    readonly property bool candles: style === "candles"
 
     onSeriesChanged: requestPaint()
     onStyleChanged: requestPaint()
@@ -785,6 +795,46 @@ Panel {
         ctx.setLineDash([])
       }
 
+      if (canvas.candles) {
+        var sticks = Model.seriesBars(canvas.series, canvas.width, canvas.height, canvas.pad, canvas.endTime, canvas.boundsValue, canvas.interval)
+        ctx.lineWidth = 1
+        ctx.lineCap = "butt"
+        for (var cp = 0; cp < 2; cp++) {
+          var rising = cp === 0
+          ctx.strokeStyle = rising ? canvas.upColor : canvas.downColor
+          ctx.fillStyle = rising ? canvas.upColor : canvas.downColor
+          for (var k = 0; k < sticks.length; k++) {
+            var st = sticks[k]
+            if (st.rising !== rising) continue
+            var cx = Math.round(st.x) + 0.5
+            var top = Math.min(st.open, st.close)
+            var bottom = Math.max(st.open, st.close)
+            // Wicks stop at the body so a hollow body stays empty.
+            ctx.beginPath()
+            ctx.moveTo(cx, st.high)
+            ctx.lineTo(cx, top)
+            ctx.moveTo(cx, bottom)
+            ctx.lineTo(cx, Math.max(st.low, bottom))
+            ctx.stroke()
+            var left = Math.round(cx - st.half) + 0.5
+            var w = Math.max(1, Math.round(st.half * 2))
+            var hgt = bottom - top
+            if (hgt < 1) {
+              // Doji: a flat body.
+              ctx.beginPath()
+              ctx.moveTo(left, Math.round(top) + 0.5)
+              ctx.lineTo(left + w, Math.round(top) + 0.5)
+              ctx.stroke()
+            } else if (st.up && w > 2) {
+              ctx.strokeRect(left, Math.round(top) + 0.5, w, Math.round(hgt))
+            } else {
+              ctx.fillRect(left - 0.5, Math.round(top), w + 1, Math.max(1, Math.round(hgt)))
+            }
+          }
+        }
+        return
+      }
+
       if (canvas.bars) {
         // OHLC: vertical high-low line, open tick left, close tick right.
         // Two passes (up, then down) keep it to two stroke calls.
@@ -822,6 +872,65 @@ Panel {
     }
   }
 
+  // Volume histogram drawn under the price chart, sharing its x slots.
+  component VolumeCanvas: Canvas {
+    id: vol
+    property var series: []
+    property real pad: 2
+    property real endTime: 0
+    property real interval: 0
+    property string range: ""
+    property bool byOpen: false
+    property color upColor: "white"
+    property color downColor: "white"
+    property color gridColor: "white"
+
+    onSeriesChanged: requestPaint()
+    onByOpenChanged: requestPaint()
+    onUpColorChanged: requestPaint()
+    onDownColorChanged: requestPaint()
+    onGridColorChanged: requestPaint()
+    onEndTimeChanged: requestPaint()
+    onIntervalChanged: requestPaint()
+    onRangeChanged: requestPaint()
+    onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
+
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.reset()
+      var bars = Model.seriesVolumes(vol.series, vol.width, vol.height, vol.pad, vol.endTime, vol.interval, vol.byOpen)
+      if (!bars.length) return
+
+      ctx.strokeStyle = Qt.rgba(vol.gridColor.r, vol.gridColor.g, vol.gridColor.b, 0.18)
+      ctx.lineWidth = 1
+      ctx.setLineDash([3, 3])
+      ctx.beginPath()
+      var ticks = Model.chartTimeTicks(vol.series, vol.range, vol.endTime, vol.interval)
+      for (var g = 0; g < ticks.length; g++) {
+        var gx = vol.pad + ticks[g].fraction * (vol.width - vol.pad * 2)
+        ctx.moveTo(gx, 0)
+        ctx.lineTo(gx, vol.height)
+      }
+      ctx.moveTo(vol.pad, 0.5)
+      ctx.lineTo(vol.width - vol.pad, 0.5)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      for (var pass = 0; pass < 2; pass++) {
+        var up = pass === 0
+        var c = up ? vol.upColor : vol.downColor
+        ctx.fillStyle = Qt.rgba(c.r, c.g, c.b, 0.5)
+        for (var i = 0; i < bars.length; i++) {
+          var b = bars[i]
+          if (b.up !== up) continue
+          var w = Math.max(1, Math.round(b.half * 2))
+          ctx.fillRect(Math.round(b.x - b.half), b.top, w, vol.height - b.top)
+        }
+      }
+    }
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: root.anchorItem
@@ -856,7 +965,8 @@ Panel {
           }
         }
         else if (text === "c") root.selectCurrency(1)
-        else if (text === "b") root.toggleChartStyle()
+        else if (text === "b") root.toggleChartStyle(1)
+        else if (text === "B") root.toggleChartStyle(-1)
         else if (text === "[") root.cycleWatchlist(-1)
         else if (text === "]") root.cycleWatchlist(1)
         else if (text === ",") root.cycleRange(-1)
@@ -1508,14 +1618,15 @@ Panel {
                   }
 
                   Button {
-                    text: root.barStyle ? "Bars" : "Line"
+                    text: root.chartStyleNames[root.chartStyle] || "Line"
                     selected: root.barStyle
                     fontSize: Style.font.caption
                     foreground: root.barForeground
                     horizontalPadding: Style.space(8)
                     verticalPadding: Style.space(3)
-                    tooltipText: "Chart style (b)"
-                    onClicked: root.toggleChartStyle()
+                    tooltipText: "Chart style (b) · right-click to go back"
+                    onClicked: root.toggleChartStyle(1)
+                    onRightClicked: root.toggleChartStyle(-1)
                   }
                 }
 
@@ -1523,13 +1634,17 @@ Panel {
                 Item {
                   id: chartFrame
                   width: parent.width
-                  height: Style.space(250)
+                  // Price on top, volume in a band below it, one chart.
+                  readonly property bool hasVolume: Model.seriesMaxVolume(root.detailSeries) > 0
+                  readonly property real volumeHeight: hasVolume ? Style.space(64) : 0
+                  readonly property real priceHeight: Style.space(250)
+                  height: priceHeight + volumeHeight
                   readonly property var bounds: Model.seriesBounds(root.detailSeries, null, root.barStyle)
                   readonly property var selectionSeries: root.detailSeries
                   onSelectionSeriesChanged: clearSelection()
                   property int selectionStart: -1
                   property int selectionEnd: -1
-                  readonly property var points: Model.seriesPoints(root.detailSeries, width, height,
+                  readonly property var points: Model.seriesPoints(root.detailSeries, width, priceHeight,
                     detailChart.pad, detailChart.endTime, detailChart.boundsValue, detailChart.interval, root.barStyle)
                   readonly property var measurement: Selection.measurement(root.detailSeries, selectionStart, selectionEnd)
                   readonly property color selectionColor: measurement ? root.signedColor(measurement.change) : root.barForeground
@@ -1542,7 +1657,10 @@ Panel {
 
                   SeriesCanvas {
                     id: detailChart
-                    anchors.fill: parent
+                    x: 0
+                    y: 0
+                    width: parent.width
+                    height: chartFrame.priceHeight
                     series: root.detailSeries
                     endTime: root.chartEndFor(root.detailQuote)
                     interval: Model.intervalSeconds(Model.chartInterval(root.activeRange))
@@ -1560,6 +1678,35 @@ Panel {
                       ? root.detailQuote.prevClose : null
                   }
 
+                  VolumeCanvas {
+                    id: volumeChart
+                    visible: chartFrame.hasVolume
+                    x: 0
+                    y: chartFrame.priceHeight
+                    width: parent.width
+                    height: chartFrame.volumeHeight
+                    series: root.detailSeries
+                    pad: detailChart.pad
+                    endTime: detailChart.endTime
+                    interval: detailChart.interval
+                    range: root.activeRange
+                    byOpen: root.chartStyle === "bars"
+                    upColor: root.upColor
+                    downColor: root.downColor
+                    gridColor: root.barForeground
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    visible: chartFrame.hasVolume
+                    x: chartFrame.width - width - Style.space(4)
+                    y: chartFrame.priceHeight + Style.space(2)
+                    text: "Vol " + Model.formatVolume(Model.seriesMaxVolume(root.detailSeries))
+                    color: root.mutedForeground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
                   Repeater {
                     model: 3
 
@@ -1571,7 +1718,7 @@ Panel {
                         ? bounds.min + (bounds.max - bounds.min) * (index + 1) / 4 : 0
                       visible: root.detailSeries.length >= 2
                       x: chartFrame.width - width - Style.space(4)
-                      y: bounds ? Model.valueToY(value, bounds, chartFrame.height, detailChart.pad) - height / 2 : 0
+                      y: bounds ? Model.valueToY(value, bounds, chartFrame.priceHeight, detailChart.pad) - height / 2 : 0
                       text: bounds ? Model.formatPrice(value) : ""
                       color: root.mutedForeground
                       font.family: root.fontFamily
@@ -1591,7 +1738,7 @@ Panel {
                   }
                   Text {
                     textFormat: Text.PlainText
-                    anchors.bottom: parent.bottom
+                    anchors.bottom: detailChart.bottom
                     anchors.right: parent.right
                     anchors.rightMargin: Style.space(4)
                     text: chartFrame.bounds ? Model.formatPrice(chartFrame.bounds.min) : ""

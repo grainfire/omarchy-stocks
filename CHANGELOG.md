@@ -8,6 +8,12 @@ All notable changes to this plugin are documented here.
 
 - Bar (OHLC) chart style for the detail chart, toggled with the `Line`/`Bars` chip or `b`, saved in state.
 - Market cap in the detail stats table, from Yahoo's crumb-free fundamentals timeseries, converted to the display currency when a rate is available.
+- Hollow candle chart style: colour is close vs previous close, the body is hollow when close ≥ open and filled otherwise. The style chip and `b` cycle Line → Bars → Candles; right-click or `B` goes back.
+- Volume histogram in a band under the price in the detail chart, sharing its x slots and coloured like the bars or candles above it.
+
+### Fixed
+
+- Market cap loads again. Yahoo stopped returning `trailingMarketCap` rows, so it falls back to the latest reported ordinary share count × live price, shown with "≈". For ADRs the share count is of ordinary shares, so the estimate can be off by the ADS ratio.
 
 ### Changed
 
